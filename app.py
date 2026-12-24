@@ -74,6 +74,9 @@ st.set_page_config(
 @st.cache_resource(show_spinner=False)
 def _load_pipeline():
     data, failed_seasons, used_fallback = load_epl_dataset(tuple(DEFAULT_SEASONS))
+    if used_fallback:
+        st.error("Data EPL tidak tersedia. Prediksi dinonaktifkan agar data simulasi tidak dianggap sebagai hasil nyata.")
+        st.stop()
     feature_df, team_stats, h2h_history = build_feature_dataset(data)
     artifacts = train_and_evaluate(feature_df)
     return {
@@ -147,15 +150,10 @@ with st.spinner("Memuat data dari DataHub.io dan menyiapkan model..."):
     pipeline = _load_pipeline()
 
 data = pipeline["data"]
-teams = get_team_list(data)
+teams = get_team_list(data[data.Season == data.iloc[-1].Season])
+st.sidebar.caption(f"Data hingga {data.Date.max():%d-%m-%Y}. Pilihan tim mengikuti musim terakhir yang tersedia.")
 
-if pipeline["used_fallback"]:
-    st.sidebar.warning(
-        "DataHub.io tidak dapat diakses saat ini, sehingga aplikasi memakai "
-        "data sintetis sementara sebagai demonstrasi.",
-        icon="\u26a0\ufe0f",
-    )
-elif pipeline["failed_seasons"]:
+if pipeline["failed_seasons"]:
     st.sidebar.info(
         f"{len(pipeline['failed_seasons'])} dari {len(DEFAULT_SEASONS)} musim gagal diunduh dari "
         "DataHub.io dan dilewati; data musim lain tetap dipakai."
@@ -207,6 +205,10 @@ if page == "Prediksi Pertandingan":
         st.divider()
         st.subheader("Hasil Prediksi")
 
+        weight = pipeline["artifacts"]["weights"]["XGBoost"]
+        outcome = {"H": "Menang kandang", "D": "Seri", "A": "Menang tandang"}[result["decision"]]
+        st.write(f"**{outcome}** · Skor paling mungkin untuk hasil pilihan model.")
+        st.caption(f"Keputusan memakai bobot seri {weight:.2f} dari validasi. Grafik menampilkan probabilitas asli sehingga urutannya bisa berbeda.")
         score_col, proba_col = st.columns([1, 2])
         with score_col:
             st.metric(
@@ -224,7 +226,7 @@ if page == "Prediksi Pertandingan":
         # --- "View SHAP Feature Explanation" ---
         st.subheader("Penjelasan Prediksi (SHAP)")
         st.caption(
-            "Nilai positif mendorong prediksi ke arah hasil yang paling mungkin di atas; "
+            "Nilai positif mendorong prediksi ke arah hasil pilihan model; "
             "nilai negatif menekannya."
         )
         shap_series = result["shap_values"].rename(FEATURE_LABELS).sort_values(key=abs, ascending=True)
@@ -313,12 +315,14 @@ elif page == "Tentang Sistem & Model":
     st.write(f"Data latih: **{artifacts['n_train']:,}** laga &nbsp;|&nbsp; Data uji: **{artifacts['n_test']:,}** laga (time-based split).")
 
     st.subheader("Evaluasi Klasifikasi Hasil Pertandingan (H/D/A)")
+    st.caption("Presisi, recall dan F1 memakai rata-rata makro. Bobot seri dipilih pada 20% terakhir data latih. Setelah evaluasi, XGBoost dilatih ulang pada seluruh riwayat.")
     metrics_df = pd.DataFrame(artifacts["metrics"]).T
     st.dataframe(metrics_df.style.format("{:.3f}"), width="stretch")
 
     st.subheader("Evaluasi Regresi Skor Pertandingan")
+    st.caption("RMSE dan MAE mengukur estimasi gol sebelum pembulatan. Skor tepat adalah proporsi laga dengan kedua gol diprediksi benar.")
     score_metrics_df = pd.DataFrame(artifacts["score_metrics"]).T
-    st.dataframe(score_metrics_df.style.format("{:.3f}"), width="stretch")
+    st.dataframe(score_metrics_df.style.format({"RMSE":"{:.3f}", "MAE":"{:.3f}", "Skor tepat":"{:.2%}"}), width="stretch")
 
     st.caption(
         "XGBoost dipakai sebagai model utama; Random Forest sebagai benchmark dan "
@@ -386,3 +390,4 @@ else:
             summary.style.format({"Rata-rata": "{:.2f}", "Std. Deviasi": "{:.2f}"}),
             hide_index=True, width="stretch",
         )
+
