@@ -55,6 +55,8 @@ def _dataset_fingerprint(feature_df: pd.DataFrame, test_frac: float) -> str:
     training terakhir, model tidak perlu dilatih ulang dari nol.
     """
     key_parts = [
+        hashlib.sha256(pd.util.hash_pandas_object(feature_df, index=False).values.tobytes()).hexdigest(),
+        xgb.__version__, "elo-v1",
         str(len(feature_df)),
         str(feature_df["Date"].max()) if "Date" in feature_df.columns and len(feature_df) else "",
         str(test_frac),
@@ -87,131 +89,96 @@ def _save_model_cache(fingerprint: str, artifacts: dict) -> None:
         pass  # Cache disk bersifat opsional; kegagalan menulis tidak fatal
 
 
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.base import clone
+from scipy.stats import poisson
+
+
+def _choose_weight(model, x, y):
+    """Tune draw decision on the final fifth of training only. A,D,H order."""
+    cut = int(len(x) * .8)
+    med = x.iloc[:cut].median().fillna(0)
+    fit = clone(model).fit(x.iloc[:cut].fillna(med), y[:cut])
+    prob = fit.predict_proba(x.iloc[cut:].fillna(med))
+
+    def objective(weight):
+        pred = (prob * [1, weight, 1]).argmax(axis=1)
+        return accuracy_score(y[cut:], pred) + f1_score(y[cut:], pred, average="macro")
+
+    return max([1., 1.1, 1.2, 1.3, 1.4, 1.5, 1.6], key=objective)
+
+
+def _score(home, away, outcome):
+    """Most likely independent Poisson score conditional on the decision."""
+    goals = np.arange(int(max(home, away)) + 3)
+    joint = np.outer(poisson.pmf(goals, home), poisson.pmf(goals, away))
+    diff = goals[:, None] - goals
+    joint[np.sign(diff) != outcome - 1] = -1
+    return tuple(map(int, np.unravel_index(joint.argmax(), joint.shape)))
+
+
 @st.cache_resource(show_spinner=False)
-def train_and_evaluate(feature_df: pd.DataFrame, test_frac: float = 0.15):
-    """
-    Melatih model utama (XGBoost) dan model benchmark/baseline (Random
-    Forest, Logistic Regression) menggunakan time-based split, lalu
-    mengevaluasinya dengan metrik Accuracy/Precision/Recall/F1 (klasifikasi
-    hasil pertandingan) dan RMSE/MAE (regresi skor).
-
-    Hasil pelatihan disimpan ke cache disk (lihat MODEL_CACHE_PATH); bila
-    data & konfigurasi tidak berubah, proses berikutnya (mis. saat aplikasi
-    bangun dari mode tidur) cukup memuat model dari disk tanpa melatih ulang.
-    """
-    fingerprint = _dataset_fingerprint(feature_df, test_frac)
-    cached_artifacts = _load_model_cache(fingerprint)
-    if cached_artifacts is not None:
-        return cached_artifacts
-
+def train_and_evaluate(feature_df, test_frac=.15):
     df = feature_df.dropna(subset=["FTHG", "FTAG", "FTR"]).sort_values("Date").reset_index(drop=True)
+    key = _dataset_fingerprint(df, test_frac)
+    cached = _load_model_cache(key)
+    if cached is not None:
+        return cached
+    n = int(len(df) * (1 - test_frac))
+    encoder = LabelEncoder().fit(["A", "D", "H"])
+    y = encoder.transform(df.FTR)
+    if not 0 < n < len(df) or len(set(y[:int(.8*n)])) != 3:
+        raise ValueError("Data latih harus memuat A, D, H serta menyisakan data uji.")
+    x = df[FEATURE_COLUMNS].astype(float)
+    train = x.iloc[:n]
+    med = train.median().fillna(0)
+    tr, te = train.fillna(med), x.iloc[n:].fillna(med)
+    params = dict(n_estimators=105, max_depth=2, learning_rate=.045, min_child_weight=12,
+                  reg_lambda=6, subsample=.85, colsample_bytree=.8, random_state=42, n_jobs=2)
+    rf = dict(n_estimators=300, max_depth=8, min_samples_leaf=15, random_state=42, n_jobs=2)
+    main = xgb.XGBClassifier(**params)
+    models = {"XGBoost": main, "Random Forest": RandomForestClassifier(**rf),
+              "Logistic Regression": make_pipeline(StandardScaler(), LogisticRegression(C=.04))}
+    weights, metrics, decisions = {}, {}, {}
+    for name, model in models.items():
+        weights[name] = _choose_weight(model, train, y[:n])
+        prob = model.fit(tr, y[:n]).predict_proba(te)
+        decisions[name] = (prob * [1, weights[name], 1]).argmax(axis=1)
+        metrics[name] = _classification_metrics(y[n:], decisions[name])
 
-    X = df[FEATURE_COLUMNS].copy()
-    medians = X.median(numeric_only=True)
-    X = X.fillna(medians)
+    targets = df[["FTHG", "FTAG"]].to_numpy()
+    scores = {}
+    goal_model = xgb.XGBRegressor(objective="count:poisson", **params)
+    for name, reg in [("XGBoost", goal_model), ("Random Forest", RandomForestRegressor(**rf))]:
+        pred = np.column_stack([clone(reg).fit(tr, col).predict(te) for col in targets[:n].T])
+        exact = [_score(h, a, c) for (h, a), c in zip(pred, decisions[name])]
+        scores[name] = {"RMSE": np.sqrt(mean_squared_error(targets[n:], pred)),
+                        "MAE": mean_absolute_error(targets[n:], pred),
+                        "Skor tepat": np.mean(np.all(exact == targets[n:], axis=1))}
 
-    label_encoder = LabelEncoder()
-    y_cls = label_encoder.fit_transform(df["FTR"])
-    y_home, y_away = df["FTHG"].to_numpy(), df["FTAG"].to_numpy()
-
-    n = len(df)
-    split = max(int(n * (1 - test_frac)), 1)
-    X_train, X_test = X.iloc[:split], X.iloc[split:]
-    y_cls_train, y_cls_test = y_cls[:split], y_cls[split:]
-    yh_train, yh_test = y_home[:split], y_home[split:]
-    ya_train, ya_test = y_away[:split], y_away[split:]
-
-    # ---- Klasifikasi hasil pertandingan (H/D/A) ----
-    xgb_clf = xgb.XGBClassifier(
-        n_estimators=300, max_depth=4, learning_rate=0.05,
-        subsample=0.8, colsample_bytree=0.8,
-        objective="multi:softprob", eval_metric="mlogloss",
-        random_state=RANDOM_STATE,
-    )
-    xgb_clf.fit(X_train, y_cls_train)
-
-    rf_clf = RandomForestClassifier(
-        n_estimators=300, max_depth=8, min_samples_split=5, random_state=RANDOM_STATE,
-    )
-    rf_clf.fit(X_train, y_cls_train)
-
-    logreg = LogisticRegression(max_iter=1000, C=1.0)
-    logreg.fit(X_train, y_cls_train)
-
-    metrics = {
-        "XGBoost": _classification_metrics(y_cls_test, xgb_clf.predict(X_test)),
-        "Random Forest": _classification_metrics(y_cls_test, rf_clf.predict(X_test)),
-        "Logistic Regression": _classification_metrics(y_cls_test, logreg.predict(X_test)),
-    }
-
-    # ---- Regresi skor (FTHG & FTAG) ----
-    xgb_home = xgb.XGBRegressor(
-        n_estimators=300, max_depth=4, learning_rate=0.05,
-        subsample=0.8, colsample_bytree=0.8, random_state=RANDOM_STATE,
-    )
-    xgb_home.fit(X_train, yh_train)
-    xgb_away = xgb.XGBRegressor(
-        n_estimators=300, max_depth=4, learning_rate=0.05,
-        subsample=0.8, colsample_bytree=0.8, random_state=RANDOM_STATE,
-    )
-    xgb_away.fit(X_train, ya_train)
-
-    rf_home = RandomForestRegressor(n_estimators=300, max_depth=8, random_state=RANDOM_STATE)
-    rf_home.fit(X_train, yh_train)
-    rf_away = RandomForestRegressor(n_estimators=300, max_depth=8, random_state=RANDOM_STATE)
-    rf_away.fit(X_train, ya_train)
-
-    def _score_metrics(model_h, model_a):
-        ph, pa = model_h.predict(X_test), model_a.predict(X_test)
-        y_all = np.concatenate([yh_test, ya_test])
-        p_all = np.concatenate([ph, pa])
-        rmse = float(np.sqrt(mean_squared_error(y_all, p_all)))
-        mae = float(mean_absolute_error(y_all, p_all))
-        return {"RMSE": rmse, "MAE": mae}
-
-    score_metrics = {
-        "XGBoost": _score_metrics(xgb_home, xgb_away),
-        "Random Forest": _score_metrics(rf_home, rf_away),
-    }
-
-    explainer = shap.TreeExplainer(xgb_clf)
-
-    artifacts = {
-        "xgb_clf": xgb_clf, "rf_clf": rf_clf, "logreg": logreg,
-        "xgb_home": xgb_home, "xgb_away": xgb_away,
-        "label_encoder": label_encoder, "medians": medians,
-        "metrics": metrics, "score_metrics": score_metrics,
-        "explainer": explainer,
-        "n_train": len(X_train), "n_test": len(X_test),
-    }
-    _save_model_cache(fingerprint, artifacts)
+    # Freeze holdout metrics before fitting production models on all completed matches.
+    med = x.median().fillna(0)
+    full = x.fillna(med)
+    main.fit(full, y)
+    home, away = [clone(goal_model).fit(full, col) for col in targets.T]
+    artifacts = dict(xgb_clf=main, xgb_home=home, xgb_away=away, medians=med,
+                     metrics=metrics, score_metrics=scores, weights=weights,
+                     label_encoder=encoder, explainer=shap.TreeExplainer(main),
+                     n_train=n, n_test=len(te))
+    _save_model_cache(key, artifacts)
     return artifacts
 
 
-def predict_match(artifacts: dict, snapshot: dict) -> dict:
-    """
-    Menjalankan model utama (XGBoost) untuk satu pertandingan baru:
-    memprediksi skor (regresi) dan probabilitas hasil H/D/A (klasifikasi),
-    lengkap dengan nilai SHAP untuk kelas hasil yang paling mungkin.
-    """
+def predict_match(artifacts, snapshot):
     x = pd.DataFrame([snapshot])[FEATURE_COLUMNS].fillna(artifacts["medians"])
-
-    proba = artifacts["xgb_clf"].predict_proba(x)[0]
-    classes = artifacts["label_encoder"].inverse_transform(np.arange(len(proba)))
-    proba_map = dict(zip(classes, proba))
-
-    home_goals = max(0, int(round(float(artifacts["xgb_home"].predict(x)[0]))))
-    away_goals = max(0, int(round(float(artifacts["xgb_away"].predict(x)[0]))))
-
-    predicted_class_idx = int(np.argmax(proba))
-    shap_values = _extract_shap_for_class(artifacts["explainer"], x, predicted_class_idx)
-
-    return {
-        "predicted_score": (home_goals, away_goals),
-        "win_probability": proba_map,
-        "shap_values": shap_values,
-        "feature_row": x.iloc[0],
-    }
+    prob = artifacts["xgb_clf"].predict_proba(x)[0]
+    idx = int(np.argmax(prob * [1, artifacts["weights"]["XGBoost"], 1]))
+    home, away = [float(artifacts[k].predict(x)[0]) for k in ("xgb_home", "xgb_away")]
+    return dict(predicted_score=_score(home, away, idx), decision="ADH"[idx],
+                win_probability=dict(zip("ADH", prob)),
+                shap_values=_extract_shap_for_class(artifacts["explainer"], x, idx),
+                feature_row=x.iloc[0])
 
 
 def _extract_shap_for_class(explainer, x: pd.DataFrame, class_idx: int) -> pd.Series:
@@ -226,3 +193,4 @@ def _extract_shap_for_class(explainer, x: pd.DataFrame, class_idx: int) -> pd.Se
         else:
             sv = arr[0]
     return pd.Series(sv, index=x.columns)
+
