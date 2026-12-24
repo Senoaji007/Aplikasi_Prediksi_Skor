@@ -1,10 +1,6 @@
 """
 features.py
 ============
-Rekayasa fitur performa tim PRA-PERTANDINGAN : form 5 laga terakhir, rata-rata gol, rata-rata statistik
-tembakan, dan rekam jejak head-to-head -- dihitung secara satu-pass
-kronologis agar TIDAK ADA kebocoran data (data leakage) dari hasil
-pertandingan ke fitur pertandingan itu sendiri.
 """
 
 from __future__ import annotations
@@ -16,16 +12,6 @@ import pandas as pd
 import streamlit as st
 
 N_FORM = 5  # jumlah pertandingan terakhir untuk fitur "form"
-
-FEATURE_COLUMNS = [
-    "home_form_gf", "home_form_ga", "home_form_points",
-    "home_form_shots", "home_form_sot", "home_form_shots_faced", "home_form_sot_faced",
-    "home_form_shot_accuracy", "home_form_def_pressure",
-    "away_form_gf", "away_form_ga", "away_form_points",
-    "away_form_shots", "away_form_sot", "away_form_shots_faced", "away_form_sot_faced",
-    "away_form_shot_accuracy", "away_form_def_pressure",
-    "h2h_matches", "h2h_home_win_rate", "h2h_avg_goal_diff",
-]
 
 FEATURE_LABELS = {
     "home_form_gf": "Rata-rata gol dicetak tim kandang (5 laga)",
@@ -52,8 +38,24 @@ FEATURE_LABELS = {
 }
 
 
+FEATURE_LABELS.update({
+    "elo_gap": "Selisih Elo kandang dan tandang",
+    "elo_total": "Jumlah Elo kedua tim",
+    "gd_gap": "Selisih performa gol (20 laga)",
+    "sot_gap": "Selisih performa tembakan tepat sasaran (20 laga)",
+    "venue_gap": "Selisih gol bersih sesuai lokasi (12 laga)",
+    "home_attack": "Gol kandang dan kebobolan lawan (20 laga)",
+    "away_attack": "Gol tandang dan kebobolan lawan (20 laga)",
+})
+FEATURE_COLUMNS = list(FEATURE_LABELS)
+
+
 def _empty_team_stats():
     return {
+        "elo": 1500.,
+        "gf": deque(maxlen=20), "ga": deque(maxlen=20),
+        "net": deque(maxlen=20), "sot": deque(maxlen=20),
+        "home": deque(maxlen=12), "away": deque(maxlen=12),
         "goals_for": deque(maxlen=N_FORM),
         "goals_against": deque(maxlen=N_FORM),
         "points": deque(maxlen=N_FORM),
@@ -133,7 +135,7 @@ def build_feature_dataset(data: pd.DataFrame):
     has_sot = "HST" in data.columns
 
     rows = []
-    for m in data.itertuples(index=False):
+    for m in data.sort_values("Date", kind="stable").itertuples(index=False):
         home, away = m.HomeTeam, m.AwayTeam
         hs, as_ = team_stats[home], team_stats[away]
         key = frozenset((home, away))
@@ -142,26 +144,36 @@ def build_feature_dataset(data: pd.DataFrame):
         feat = {
             "Date": m.Date, "Season": getattr(m, "Season", None),
             "HomeTeam": home, "AwayTeam": away,
-            **_team_form_features(hs, "home"),
-            **_team_form_features(as_, "away"),
-            **_h2h_features(h2h_history, key, home),
+            **get_snapshot_features(team_stats, h2h_history, home, away),
             "FTHG": fthg, "FTAG": ftag, "FTR": m.FTR,
         }
         rows.append(feat)
 
         # Perbarui histori SETELAH fitur diambil -> mencegah kebocoran data
+        margin = fthg - ftag
+        expected = 1 / (1 + 10 ** ((as_["elo"] - hs["elo"] - 55) / 400))
+        delta = 24 * ((1 if margin > 0 else .5 if margin == 0 else 0) - expected)
+        hs["elo"] += delta
+        as_["elo"] -= delta
+        for team, venue, gf, ga in [(hs, "home", fthg, ftag), (as_, "away", ftag, fthg)]:
+            team["gf"].append(gf)
+            team["ga"].append(ga)
+            team["net"].append(gf - ga)
+            team[venue].append(gf - ga)
         hs["goals_for"].append(fthg)
         hs["goals_against"].append(ftag)
         as_["goals_for"].append(ftag)
         as_["goals_against"].append(fthg)
         hs["points"].append(3 if fthg > ftag else (1 if fthg == ftag else 0))
         as_["points"].append(3 if ftag > fthg else (1 if fthg == ftag else 0))
-        if has_shots and pd.notna(m.HS):
+        if has_shots and pd.notna(m.HS) and pd.notna(m.AS):
             hs["shots"].append(m.HS)
             as_["shots"].append(m.AS)
             hs["shots_faced"].append(m.AS)
             as_["shots_faced"].append(m.HS)
-        if has_sot and pd.notna(m.HST):
+        if has_sot and pd.notna(m.HST) and pd.notna(m.AST):
+            hs["sot"].append(m.HST - m.AST)
+            as_["sot"].append(m.AST - m.HST)
             hs["shots_on_target"].append(m.HST)
             as_["shots_on_target"].append(m.AST)
             hs["shots_on_target_faced"].append(m.AST)
@@ -178,7 +190,15 @@ def get_snapshot_features(team_stats: dict, h2h_history: dict, home_team: str, a
     as_ = team_stats.get(away_team, _empty_team_stats())
     key = frozenset((home_team, away_team))
     return {
+        "elo_gap": hs["elo"] - as_["elo"],
+        "elo_total": hs["elo"] + as_["elo"],
+        "gd_gap": _avg(hs["net"]) - _avg(as_["net"]),
+        "sot_gap": _avg(hs["sot"]) - _avg(as_["sot"]),
+        "venue_gap": _avg(hs["home"]) - _avg(as_["away"]),
+        "home_attack": _avg(hs["gf"]) + _avg(as_["ga"]),
+        "away_attack": _avg(as_["gf"]) + _avg(hs["ga"]),
         **_team_form_features(hs, "home"),
         **_team_form_features(as_, "away"),
         **_h2h_features(h2h_history, key, home_team),
     }
+
