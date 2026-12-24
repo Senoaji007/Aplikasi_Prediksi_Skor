@@ -1,25 +1,6 @@
 """
 data_utils.py
 =============
-Pengumpulan data sekunder pertandingan Liga Primer Inggris (EPL).
-
-PERBAIKAN (masalah: statistik/klasemen berubah-ubah, semua tim "main 15 kali",
-juara tiap musim tidak sesuai):
-
-  * DataHub.io memperbarui datasetnya SETIAP HARI lewat GitHub Actions.
-    Dulu aplikasi mengunduh dari DataHub saat dijalankan, lalu menyimpan hasilnya
-    di cache 12 jam TANPA pernah memeriksa isinya. Jika satu unduhan salah/terpotong,
-    data salah itu ikut tersimpan dan dipakai untuk klasemen + pelatihan model.
-  * Label musim dulu diambil dari NAMA FILE yang diminta, bukan dari isi data.
-    Jadi file yang isinya salah tetap diberi label musim yang "benar".
-
-Sekarang:
-  1. Data dibaca dari berkas lokal  data/season-XXYY.csv  (di-commit ke repo ->
-     tetap, tidak berubah sendiri, hasil bisa direproduksi).
-  2. Bila berkas lokal belum ada, diunduh dari football-data.co.uk (sumber asli),
-     lalu DataHub.io sebagai cadangan, kemudian DISIMPAN ke data/.
-  3. Setiap musim DIVALIDASI (380 laga, 20 tim, 38 laga/tim, tanggal sesuai musim).
-     Musim yang tidak lolos dibuang dan dilaporkan, bukan dipakai diam-diam.
 """
 
 from __future__ import annotations
